@@ -208,6 +208,7 @@ struct btf_encoder {
 	struct elf_secinfo *secinfo;
 	size_t             seccnt;
 	uint64_t           addr_base;
+	bool               is_rel;
 	int                encode_vars;
 	struct btf_encoder_func_states func_states;
 	struct btf_encoder_func_states loc_states;
@@ -3085,6 +3086,7 @@ struct btf_encoder *btf_encoder__new(struct cu *cu, const char *detached_filenam
 		}
 
 		encoder->addr_base = addr_base == UINT64_MAX ? 0 : addr_base;
+		encoder->is_rel = ehdr.e_type == ET_REL;
 
 		if (!found_percpu && encoder->verbose)
 			printf("%s: '%s' doesn't have '%s' section\n", __func__, cu->filename, PERCPU_SECTION);
@@ -3168,10 +3170,12 @@ static bool ftype__has_uncertain_arg_loc(struct cu *cu, struct ftype *ftype)
 
 #define BTF_LOC_PARAM_FBREG	0xffffffff
 
-static int btf_encoder__add_loc_param(struct parameter *param, uint64_t base,
+static int btf_encoder__add_loc_param(struct btf_encoder *encoder,
+				      struct parameter *param,
 				      struct loc_param *lp)
 {
 	uint8_t size = param->loc_size ?: sizeof(uint64_t);
+	uint64_t base = encoder->addr_base;
 	uint64_t value;
 
 	memset(lp, 0, sizeof(*lp));
@@ -3183,9 +3187,18 @@ static int btf_encoder__add_loc_param(struct parameter *param, uint64_t base,
 		lp->size = size;
 		lp->flags = BTF_LOC_PARAM_CONST;
 		if (param->loc_addr) {
+			/*
+			 * The address is encoded as an offset from the image
+			 * base. A relocatable object has no image base, its
+			 * sections are loaded separately, so there is no
+			 * offset that would describe the address.
+			 */
+			if (encoder->is_rel || value < base) {
+				memset(lp, 0, sizeof(*lp));
+				return 0;
+			}
 			lp->flags |= BTF_LOC_PARAM_ADDR;
-			if (value >= base)
-				value -= base;
+			value -= base;
 		}
 		if (param->loc_signed)
 			lp->flags |= BTF_LOC_PARAM_SIGNED;
@@ -3304,7 +3317,7 @@ static int btf_encoder__add_inline_expansion(struct btf_encoder *encoder,
 	}
 	inline_expansion__for_each_parameter(ie, param) {
 		if (param->idx < loc->nparams)
-			btf_encoder__add_loc_param(param, encoder->addr_base,
+			btf_encoder__add_loc_param(encoder, param,
 						   &loc->params[param->idx]);
 	}
 	err = btf_encoder__save_func(encoder, ie->function, NULL, loc);

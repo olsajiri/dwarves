@@ -154,6 +154,70 @@ if ! inline_sites=$(pfunct --inline_sites "$obj" 2>/dev/null) ||
 fi
 }
 
+# The address argument of an inline site in a relocatable object (like kernel
+# module) can't be relative to the object base, the sections are loaded
+# separately. It must be encoded as an offset in its section, with the
+# section stored in the LOC_PARAM name.
+run_inline_btf_rel_test()
+{
+	local src=${outdir}/btf_inline_rel.c
+	local obj=${outdir}/btf_inline_rel.o
+	local btf=${obj}.btf
+	local inline_sites
+
+cat > "$src" <<'EOF'
+struct obj { int a; int b; };
+struct obj global_obj = { 1, 2 };
+int global_bss[16];
+
+__attribute__((noinline)) int consume(struct obj *obj, int *arr)
+{
+	__asm__ volatile("");
+	return obj->a + arr[3];
+}
+
+static inline __attribute__((always_inline)) int use_ptr(struct obj *obj, int *arr)
+{
+	return consume(obj, arr) + 1;
+}
+
+__attribute__((noinline)) int wrapper_ptr(int value)
+{
+	return use_ptr(&global_obj, global_bss) + value;
+}
+EOF
+
+"$CC" -g -O2 -c -o "$obj" "$src"
+if [[ $? -ne 0 ]]; then
+	error_log "Could not compile $src"
+	test_fail
+fi
+
+if ! pahole --btf_features=default,inline --btf_encode_detached="$btf" "$obj"; then
+	error_log "Could not encode inline BTF for $obj"
+	test_fail
+fi
+
+if ! inline_sites=$(pfunct --inline_sites "$btf" 2>/dev/null) ||
+	   ! grep -Fq 'use_ptr(' <<<"$inline_sites"; then
+	error_log "use_ptr() inline site is missing for relocatable object"
+	test_fail
+fi
+
+# The compiler might not describe the arguments with an address.
+if ! grep -Fq '[addr ' <<<"$inline_sites"; then
+	info_log "skip: no address argument for use_ptr() inline site"
+	return
+fi
+
+if ! grep -Eq 'struct obj \* obj \[addr \.data[^]+]*\+0\]' <<<"$inline_sites" ||
+	   ! grep -Eq 'int \* arr \[addr \.bss[^]+]*\+0(x[0-9a-f]+)?\]' <<<"$inline_sites"; then
+	error_log "address arguments are not relative to their sections: $inline_sites"
+	test_fail
+fi
+}
+
 run_inline_btf_test nonpie -fno-PIE -no-pie
 run_inline_btf_test pie -fPIE -pie
+run_inline_btf_rel_test
 test_pass

@@ -873,9 +873,15 @@ static const char *btf_reg_name(uint32_t reg, const struct elf_register_names *r
 	return buf;
 }
 
+/*
+ * @section is the name of the section the address location is relative
+ * to and @section_addr its address if we have it, @section is NULL for
+ * an address relative to the object base.
+ */
 static bool btf_inline_site__fprintf_loc(const struct btf_type *type,
 					 const struct btf_inline_site *site,
 					 uint64_t object_addr_base,
+					 const char *section, uint64_t section_addr,
 					 const struct elf_register_names *regs, FILE *fp)
 {
 	const uint32_t *values = (const uint32_t *)(type + 1);
@@ -891,7 +897,13 @@ static bool btf_inline_site__fprintf_loc(const struct btf_type *type,
 			value |= (uint64_t)values[1] << 32;
 		if (flags & BTF_LOC_PARAM_ADDR) {
 			fputs("addr ", fp);
-			if (object_addr_base != UINT64_MAX)
+			if (section && section_addr)
+				fprintf(fp, "%#llx",
+					(unsigned long long)(section_addr + value));
+			else if (section)
+				fprintf(fp, "%s+%#llx", section,
+					(unsigned long long)value);
+			else if (object_addr_base != UINT64_MAX)
 				fprintf(fp, "%#llx",
 					(unsigned long long)(object_addr_base + value));
 			else
@@ -982,6 +994,8 @@ static void btf_inline_site__fprintf(const struct btf_inline_site *site,
 	ftype__for_each_parameter(ftype, param) {
 		struct tag *type = cu__type(cu, param->tag.type);
 		const struct btf_type *location = NULL;
+		uint64_t loc_section_addr = 0;
+		const char *loc_section = NULL;
 		char typebuf[128];
 
 		if (i)
@@ -991,9 +1005,25 @@ static void btf_inline_site__fprintf(const struct btf_inline_site *site,
 			fprintf(fp, " %s", parameter__name(param));
 		if (i < btf_vlen(proto))
 			location = btf__type_by_id(cu->priv, param_ids[i]);
+		/* The name is the section the address location is relative to. */
+		if (location && location->name_off) {
+			loc_section = btf__name_by_offset(cu->priv, location->name_off);
+			if (loc_section && running) {
+				loc_section_addr = running_object__section_addr(running,
+										loc_section);
+			} else if (loc_section && elf_symtab) {
+				GElf_Shdr shdr;
+				size_t index;
+
+				if (elf_section_by_name(elf_symtab->elf, &shdr,
+							loc_section, &index))
+					loc_section_addr = shdr.sh_addr;
+			}
+		}
 		fputs(" [", fp);
 		if (!location || btf_kind(location) != BTF_KIND_LOC_PARAM ||
 		    !btf_inline_site__fprintf_loc(location, site, object_addr_base,
+						 loc_section, loc_section_addr,
 						 regs, fp))
 			fputs("unavailable", fp);
 		fputc(']', fp);

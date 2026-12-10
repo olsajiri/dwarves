@@ -3241,10 +3241,14 @@ static int btf_encoder__add_loc_param(struct btf_encoder *encoder,
 	return 0;
 }
 
-static bool btf_encoder__inline_addr_to_section(struct btf_encoder *encoder,
-						Dwarf_Addr addr,
-						uint32_t *section_idx,
-						uint32_t *section_offset)
+/*
+ * Find the section with all the @flags set that @addr belongs to and
+ * the offset of @addr in that section.
+ */
+static bool btf_encoder__addr_to_section(struct btf_encoder *encoder,
+					 Dwarf_Addr addr, uint64_t flags,
+					 uint32_t *section_idx,
+					 uint32_t *section_offset)
 {
 	Dwarf_Addr offset, bias;
 	Elf_Scn *section;
@@ -3253,27 +3257,27 @@ static bool btf_encoder__inline_addr_to_section(struct btf_encoder *encoder,
 
 	/*
 	 * DWFL accounts for ET_REL relocations and identifies the actual
-	 * executable section for ET_EXEC inputs.
+	 * section for ET_EXEC inputs.
 	 */
 	offset = addr;
 	section = dwfl_module_address_section(encoder->cu->dwfl, &offset, &bias);
 	idx = section ? elf_ndxscn(section) : 0;
 	if (idx && idx < encoder->seccnt &&
-	    (encoder->secinfo[idx].flags & SHF_EXECINSTR) &&
+	    (encoder->secinfo[idx].flags & flags) == flags &&
 	    offset <= UINT32_MAX)
 		goto found;
 
 	/*
 	 * DWARF PCs in ET_DYN files are link-time addresses, whereas DWFL
 	 * expects runtime addresses. Match PIE and shared-object addresses
-	 * directly against their executable ELF sections instead.
+	 * directly against their ELF sections instead.
 	 */
 	if (gelf_getehdr(encoder->cu->elf, &ehdr) == NULL ||
 	    ehdr.e_type != ET_DYN)
 		return false;
 
 	idx = get_elf_section(encoder, addr);
-	if (!idx || !(encoder->secinfo[idx].flags & SHF_EXECINSTR))
+	if (!idx || (encoder->secinfo[idx].flags & flags) != flags)
 		return false;
 
 	offset = addr - encoder->secinfo[idx].addr;
@@ -3283,6 +3287,16 @@ found:
 	*section_idx = idx;
 	*section_offset = offset;
 	return true;
+}
+
+/* Inlined instances are located in executable sections. */
+static bool btf_encoder__inline_addr_to_section(struct btf_encoder *encoder,
+						Dwarf_Addr addr,
+						uint32_t *section_idx,
+						uint32_t *section_offset)
+{
+	return btf_encoder__addr_to_section(encoder, addr, SHF_EXECINSTR,
+					    section_idx, section_offset);
 }
 
 static int btf_encoder__add_inline_expansion(struct btf_encoder *encoder,
